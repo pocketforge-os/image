@@ -5,7 +5,8 @@ The operation is intentionally narrower than mounting and copying into the
 filesystem: it copies the raw image, locates the existing short-name entry,
 reuses its cluster chain, changes only the file bytes and directory size, and
 verifies the resulting file digest.  The replacement must fit the existing
-allocation; no FAT metadata or cluster allocation is rewritten.
+allocation; when it uses fewer clusters, the unused tail is returned to the
+free pool in both FAT copies.
 """
 
 from __future__ import annotations
@@ -121,6 +122,13 @@ def read_file(stream, data_start: int, cluster_bytes: int, chain: list[int], siz
     return bytes(result[:size])
 
 
+def write_fat_entry(stream, fat_start: int, fat_bytes: int, cluster: int, value: int) -> None:
+    """Update one cluster entry in both mirrored FATs."""
+    for mirror in (fat_start, fat_start + fat_bytes):
+        stream.seek(mirror + cluster * 4)
+        stream.write(struct.pack("<I", value))
+
+
 def short_name(name: str) -> bytes:
     stem, dot, suffix = name.upper().partition(".")
     if not dot or not stem or not suffix or len(stem) > 8 or len(suffix) > 3:
@@ -152,12 +160,18 @@ def main() -> int:
             stream, data_start, cluster_bytes, fat_start, fat_bytes, root_cluster, wanted_name
         )
         capacity = len(chain) * cluster_bytes
+        needed = (len(replacement) + cluster_bytes - 1) // cluster_bytes
         if len(replacement) > capacity:
             raise SystemExit(
                 f"replacement too large: {len(replacement)} > allocated {capacity} bytes"
             )
-        stream.seek(data_start + (chain[0] - 2) * cluster_bytes)
-        stream.write(replacement)
+        for index, cluster in enumerate(chain[:needed]):
+            chunk = replacement[index * cluster_bytes:(index + 1) * cluster_bytes]
+            stream.seek(data_start + (cluster - 2) * cluster_bytes)
+            stream.write(chunk)
+        write_fat_entry(stream, fat_start, fat_bytes, chain[needed - 1], 0x0FFFFFFF)
+        for cluster in chain[needed:]:
+            write_fat_entry(stream, fat_start, fat_bytes, cluster, 0)
         stream.seek(entry_offset + 28)
         stream.write(struct.pack("<I", len(replacement)))
         stream.flush()
