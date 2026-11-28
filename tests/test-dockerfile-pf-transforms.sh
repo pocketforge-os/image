@@ -94,53 +94,111 @@ grep -Fq "FAIL: installed output evidence export: expected 'present', got 'missi
   "$gpu_um_missing_installed_repro"
 printf '%s\n' 'PASS: gpu-um recipe guard rejects a missing installed-output evidence export'
 
-target_gpu_um_sha=dfdb19f14d045381e94f94f6bcfa11bfd43ef41d
-stale_gpu_um_sha=87ad73611a548e1805f0c21ed083915d79e34c09
-stale_dockerfile="$tmpdir/gpu-um-stale.Dockerfile"
-stale_fixture="$tmpdir/gpu-um-stale-fixture.Dockerfile"
-sed "s/$target_gpu_um_sha/$stale_gpu_um_sha/g" "$dockerfile" >"$stale_dockerfile"
-sed "s/$target_gpu_um_sha/$stale_gpu_um_sha/g" \
-  "$root/build/tests/fixtures/gpu-um-toolchain-dfdb19f1.Dockerfile" >"$stale_fixture"
+# PIN-2 (tsp-hqm1p.182.948.2): the gpu-um toolchain is keyed on the producer recipe's
+# CONTENT. The stale and decoy controls are content-keyed: no gpu-um commit sha appears here.
+python3 "$root/build/tests/test_gpu_um_recipe_guard.py" 2>&1 | tail -n 3
+gpu_um_drift="$root/build/tests/test_gpu_um_toolchain_drift.py"
+gpu_um_fixture="$root/build/tests/fixtures/gpu-um-toolchain.Dockerfile"
+recipe_arg_line=$(grep -E '^ARG PF_GPU_UM_TOOLCHAIN_RECIPE_SHA256=[0-9a-f]{64}$' "$dockerfile")
+recipe_sha=${recipe_arg_line#*=}
+[ "$(grep -cE '^[[:space:]]*ARG[[:space:]]+PF_GPU_UM_TOOLCHAIN_RECIPE_SHA256([=[:space:]]|$)' "$dockerfile")" = 1 ] || {
+  printf 'FAIL: Dockerfile.pf must carry exactly one ARG PF_GPU_UM_TOOLCHAIN_RECIPE_SHA256 line\n' >&2
+  exit 1
+}
+[ "$(sha256sum "$gpu_um_fixture" | cut -d ' ' -f 1)" = "$recipe_sha" ] || {
+  printf 'FAIL: gpu-um toolchain fixture sha256 differs from the Dockerfile.pf ARG\n' >&2
+  exit 1
+}
 
-gpu_um_stale="$tmpdir/gpu-um-stale-source-pin.log"
-if python3 "$root/build/tests/test_gpu_um_toolchain_drift.py" \
-  --dockerfile "$stale_dockerfile" \
-  --fixture "$stale_fixture" >"$gpu_um_stale" 2>&1; then
-  printf 'FAIL: gpu-um toolchain guard accepted stale live and fixture identities\n' >&2
+# 1. A fixture whose sha256 differs from the ARG (the producer recipe moved).
+stale_fixture="$tmpdir/gpu-um-stale-fixture.Dockerfile"
+{ cat "$gpu_um_fixture"; printf '# producer recipe drift\n'; } >"$stale_fixture"
+stale_fixture_sha=$(sha256sum "$stale_fixture" | cut -d ' ' -f 1)
+gpu_um_stale="$tmpdir/gpu-um-stale-fixture.log"
+if python3 "$gpu_um_drift" --fixture "$stale_fixture" >"$gpu_um_stale" 2>&1; then
+  printf 'FAIL: gpu-um toolchain guard accepted a fixture whose sha256 differs from the ARG\n' >&2
   exit 1
 fi
 grep -Fx \
-  "FAIL: live source pin: expected '$target_gpu_um_sha', got '$stale_gpu_um_sha'" \
+  "FAIL: fixture sha256 vs ARG PF_GPU_UM_TOOLCHAIN_RECIPE_SHA256: expected '$recipe_sha', got '$stale_fixture_sha'" \
   "$gpu_um_stale" >/dev/null
-grep -Fx \
-  "FAIL: fixture source pin: expected '$target_gpu_um_sha', got '$stale_gpu_um_sha'" \
-  "$gpu_um_stale" >/dev/null
-printf 'PASS: gpu-um toolchain guard rejects stale live and fixture source identities\n'
+printf 'PASS: gpu-um toolchain guard rejects a fixture whose sha256 differs from the ARG\n'
 
-# bd tsp-0df0a59562b2cb408557: decoy SHA comment — a second matching comment before the
-# real one would let re.search return the decoy (correct SHA) while the real comment
-# carries a different value. The guard now counts matches and rejects != 1.
+# 2. Decoy: a second ARG line (same or other value) makes the mirrored identity ambiguous.
 decoy_dockerfile="$tmpdir/gpu-um-decoy.Dockerfile"
 {
-  printf '# docker/Dockerfile.ge8300-mesa-cross at %s. Do NOT add\n' "$target_gpu_um_sha"
+  printf 'ARG PF_GPU_UM_TOOLCHAIN_RECIPE_SHA256=%s\n' "$stale_fixture_sha"
   cat "$dockerfile"
 } >"$decoy_dockerfile"
 decoy_log="$tmpdir/gpu-um-decoy.log"
-if python3 "$root/build/tests/test_gpu_um_toolchain_drift.py" \
-  --dockerfile "$decoy_dockerfile" >"$decoy_log" 2>&1; then
-  printf 'FAIL: gpu-um toolchain guard accepted a decoy SHA comment in the live Dockerfile\n' >&2
+if python3 "$gpu_um_drift" --dockerfile "$decoy_dockerfile" >"$decoy_log" 2>&1; then
+  printf 'FAIL: gpu-um toolchain guard accepted two PF_GPU_UM_TOOLCHAIN_RECIPE_SHA256 ARG lines\n' >&2
   exit 1
 fi
-grep -Fq "decoy comment attack detected" "$decoy_log"
-printf 'PASS: gpu-um toolchain guard rejects decoy SHA comment in the live Dockerfile\n'
+grep -Fq "expected exactly one ARG PF_GPU_UM_TOOLCHAIN_RECIPE_SHA256 line, found 2 (ambiguous)" "$decoy_log"
+printf 'PASS: gpu-um toolchain guard rejects two recipe ARG lines\n'
+
+# 3. A changed load-bearing toolchain line (the Mesa buildenv sed strip).
+changed_dockerfile="$tmpdir/gpu-um-changed-line.Dockerfile"
+sed "s|^sed -i '/^trap .rm -f -- /d' /usr/local/src/install-mesa-buildenv.sh$|sed -i '/^trap /d' /usr/local/src/install-mesa-buildenv.sh|" \
+  "$dockerfile" >"$changed_dockerfile"
+! cmp -s "$dockerfile" "$changed_dockerfile" || {
+  printf 'FAIL: load-bearing toolchain mutation did not apply\n' >&2
+  exit 1
+}
+changed_log="$tmpdir/gpu-um-changed-line.log"
+if python3 "$gpu_um_drift" --dockerfile "$changed_dockerfile" >"$changed_log" 2>&1; then
+  printf 'FAIL: gpu-um toolchain guard accepted a changed load-bearing toolchain line\n' >&2
+  exit 1
+fi
+grep -Fq "FAIL: sed strip expression:" "$changed_log"
+printf 'PASS: gpu-um toolchain guard rejects a changed load-bearing toolchain line\n'
+
+# 4. Negative control: run the gpu-um-recipe-guard stage's own RUN heredoc in a temp
+# WORKDIR, against the matching recipe (passes) and a mutated one (FATAL).
+guard_script="$tmpdir/gpu-um-recipe-guard.sh"
+awk '/^FROM .* AS gpu-um-recipe-guard$/ { in_stage = 1; next }
+     in_stage && /^FROM / { exit }
+     in_stage && /^GPUUMRECIPEGUARD$/ { exit }
+     in_stage && body { print }
+     in_stage && /^RUN <<.GPUUMRECIPEGUARD.$/ { body = 1 }' "$dockerfile" >"$guard_script"
+grep -Fq 'FATAL: gpu-um toolchain recipe drift' "$guard_script" || {
+  printf 'FAIL: gpu-um-recipe-guard RUN heredoc not found in Dockerfile.pf\n' >&2
+  exit 1
+}
+mkdir "$tmpdir/guard-good" "$tmpdir/guard-bad"
+cp "$gpu_um_fixture" "$tmpdir/guard-good/Dockerfile.ge8300-mesa-cross"
+cp "$stale_fixture" "$tmpdir/guard-bad/Dockerfile.ge8300-mesa-cross"
+(cd "$tmpdir/guard-good" && env -i PATH="$PATH" PF_GPU_UM_TOOLCHAIN_RECIPE_SHA256="$recipe_sha" \
+  /bin/sh "$guard_script") >"$tmpdir/guard-good.log" 2>&1 || {
+  cat "$tmpdir/guard-good.log" >&2
+  printf 'FAIL: gpu-um-recipe-guard RUN rejected the matching recipe\n' >&2
+  exit 1
+}
+grep -Fx "gpu-um-toolchain recipe sha256=$recipe_sha" "$tmpdir/guard-good.log" >/dev/null
+if (cd "$tmpdir/guard-bad" && env -i PATH="$PATH" PF_GPU_UM_TOOLCHAIN_RECIPE_SHA256="$recipe_sha" \
+  /bin/sh "$guard_script") >"$tmpdir/guard-bad.log" 2>&1; then
+  printf 'FAIL: gpu-um-recipe-guard RUN accepted a mutated recipe\n' >&2
+  exit 1
+fi
+grep -Fx \
+  "FATAL: gpu-um toolchain recipe drift: vendored=$recipe_sha source=$stale_fixture_sha; re-vendor build/Dockerfile.pf" \
+  "$tmpdir/guard-bad.log" >/dev/null
+printf 'PASS: gpu-um-recipe-guard RUN passes on the recipe and FATALs on a mutated one\n'
+
+# 5. No gpu-um commit sha (a standalone 40-hex run) in the gpu-um toolchain tests.
+if grep -nwE '[0-9a-f]{40}' "$gpu_um_drift" "$gpu_um_fixture" "${BASH_SOURCE[0]}"; then
+  printf 'FAIL: gpu-um toolchain tests still carry a commit sha\n' >&2
+  exit 1
+fi
+printf 'PASS: gpu-um toolchain tests carry no gpu-um commit sha\n'
 
 # bd tsp-0df0a59562b2cb408557: symlink at the fixture path — read_text() follows symlinks,
 # which would let a PR replace the fixture with attacker-controlled content.
 symlink_fixture="$tmpdir/gpu-um-symlink-fixture.Dockerfile"
-ln -s "$root/build/tests/fixtures/gpu-um-toolchain-dfdb19f1.Dockerfile" "$symlink_fixture"
+ln -s "$gpu_um_fixture" "$symlink_fixture"
 symlink_log="$tmpdir/gpu-um-symlink.log"
-if python3 "$root/build/tests/test_gpu_um_toolchain_drift.py" \
-  --fixture "$symlink_fixture" >"$symlink_log" 2>&1; then
+if python3 "$gpu_um_drift" --fixture "$symlink_fixture" >"$symlink_log" 2>&1; then
   printf 'FAIL: gpu-um toolchain guard accepted a symlink fixture\n' >&2
   exit 1
 fi
