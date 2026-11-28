@@ -1,54 +1,60 @@
 #!/usr/bin/env python3
-"""Guard load-bearing gpu-um-toolchain lines against the pinned upstream recipe.
+"""Guard the vendored gpu-um-toolchain against the producer recipe, keyed on CONTENT.
 
-THREAT MODEL (bd tsp-0df0a59562b2cb408557)
-==========================================
+PIN-2 (tsp-hqm1p.182.948.2): Dockerfile.pf's gpu-um-toolchain stage is vendored from
+gpu-um-tsp docker/Dockerfile.ge8300-mesa-cross. The image names that recipe by its
+sha256, not by a gpu-um-tsp commit:
 
-Trust boundary:
-  This guard ensures Dockerfile.pf's gpu-um-toolchain stage matches the checked-in
-  fixture (approved upstream recipe from gpu-um-tsp at a pinned commit). Both files
-  are tracked in git and can be modified via PR on shared/public CI runners.
+  - build/Dockerfile.pf declares exactly one
+    `ARG PF_GPU_UM_TOOLCHAIN_RECIPE_SHA256=<64 lowercase hex>` (platform.lock mirrors
+    that line, expected_matches = 1);
+  - build/tests/fixtures/gpu-um-toolchain.Dockerfile is the producer file verbatim, and
+    its sha256 must equal the ARG default;
+  - the load-bearing toolchain-stage lines (base image, installer sed strip, apt.llvm.org
+    transport rewrite, apt packages, MESA_* ENV, arm64 sources stanza) must still match
+    the fixture's `toolchain` stage, with only the reviewed deviations below;
+  - the `gpu-um-recipe-guard` stage copies the recipe from the gpu-um-src context and
+    fails the build with `FATAL: gpu-um toolchain recipe drift` when its sha256 differs
+    from the ARG, and gpu-um-toolchain depends on it. `--self-test` executes that stage's
+    RUN against a matching and a mutated recipe (the negative control).
 
-Attacker-controlled inputs:
-  - Dockerfile.pf content (via PR from fork/branch)
-  - Fixture file content (via PR)
-  - File paths (symlinks at fixture/dockerfile paths via PR)
-  - Multiple comment lines matching the SHA extraction regex
+Re-vendoring: when the producer recipe changes, copy it verbatim over the fixture, bump
+the ARG to its sha256, and re-align the toolchain stage until this test passes.
 
-Deployment surface:
-  Shared/public CI runners consume externally selected gpu-um-tsp source revisions
-  (via platform.lock or build args). The test runs on the PR's working tree.
-
-Already rejected by existing guard:
-  - Stale SHA in comments (vs pinned SHA) — verified by test-dockerfile-pf-transforms.sh
-  - Stage content drift (base image, sed expression, ENV, arm64 stanza, apt packages)
-  - Missing installed-output evidence export
-  - Missing toolchain stage (stage() raises ValueError)
-
-Evidenced gaps (now tested below):
-  1. Decoy SHA comment: re.search returns first match. Attacker adds fake comment
-     with correct SHA before the real one, then modifies the real comment. The test
-     checks the decoy (correct) and ignores the real (modified).
-  2. SHA comment vs build arg: Test validates the comment but not PF_GPU_UM_SHA
-     build arg. Attacker can change the build arg while leaving comment unchanged.
-  3. Symlink at fixture/dockerfile path: read_text() follows symlinks. Attacker
-     can replace fixture with symlink to attacker-controlled content.
+The commit-sha annotation guards (decoy comments, comment vs build arg) are gone with the
+annotation; the one-ARG-line check replaces them. Symlink/FIFO paths stay rejected.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 
-ARM64_DESTINATION = "/etc/apt/sources.list.d/ubuntu-arm64.sources"
-PINNED_GPU_UM_SHA = "dfdb19f14d045381e94f94f6bcfa11bfd43ef41d"
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DOCKERFILE = ROOT / "build/Dockerfile.pf"
+DEFAULT_FIXTURE = ROOT / "build/tests/fixtures/gpu-um-toolchain.Dockerfile"
+RECIPE_ARG = "PF_GPU_UM_TOOLCHAIN_RECIPE_SHA256"
+RECIPE_ARG_LINE = re.compile(rf"^ARG {RECIPE_ARG}=([0-9a-f]{{64}})$")
+ANY_RECIPE_ARG_LINE = re.compile(rf"(?m)^\s*ARG\s+{RECIPE_ARG}\b.*$")
+GUARD_STAGE = "gpu-um-recipe-guard"
+GUARD_HEREDOC = "GPUUMRECIPEGUARD"
+GUARD_RECIPE = "Dockerfile.ge8300-mesa-cross"
+GUARD_FATAL = "FATAL: gpu-um toolchain recipe drift"
+GUARD_DEPENDENCY = re.compile(rf"(?m)^COPY --from={re.escape(GUARD_STAGE)} \S+ \S+$")
+GUARD_SOURCE_COPY = re.compile(
+    r"(?m)^COPY --from=gpu-um-src docker/Dockerfile\.ge8300-mesa-cross "
+    rf"\./{re.escape(GUARD_RECIPE)}$"
+)
 
+ARM64_DESTINATION = "/etc/apt/sources.list.d/ubuntu-arm64.sources"
 # CVE-2026-109518 (bd tsp-hqm1p.143): reviewed downstream deviations from the pinned
 # upstream recipe, kept until gpu-um-tsp carries them. apt.llvm.org and ports.ubuntu.com
 # follow the stage's apt transport: ${pf_apt_scheme} is http to the NAS apt-cacher-ng while
@@ -190,60 +196,6 @@ def installed_packages(text: str) -> list[str]:
     )
 
 
-def fixture_source_sha(text: str) -> str:
-    match = re.search(
-        r"(?m)^# Vendored from gpu-um-tsp docker/Dockerfile\.ge8300-mesa-cross "
-        r"at ([0-9a-f]{8}|[0-9a-f]{40})\.$",
-        text,
-    )
-    if not match:
-        raise ValueError("gpu-um-tsp fixture source identity not found")
-    return match.group(1)
-
-
-def dockerfile_source_sha(text: str) -> str:
-    match = re.search(
-        r"(?m)^# docker/Dockerfile\.ge8300-mesa-cross "
-        r"at ([0-9a-f]{8}|[0-9a-f]{40})\. Do NOT add$",
-        text,
-    )
-    if not match:
-        raise ValueError("gpu-um-tsp live source identity not found")
-    return match.group(1)
-
-
-def count_dockerfile_source_sha_matches(text: str) -> int:
-    """Count how many lines match the live SHA comment pattern (decoy detection)."""
-    return len(
-        re.findall(
-            r"(?m)^# docker/Dockerfile\.ge8300-mesa-cross "
-            r"at (?:[0-9a-f]{8}|[0-9a-f]{40})\. Do NOT add$",
-            text,
-        )
-    )
-
-
-def count_fixture_source_sha_matches(text: str) -> int:
-    """Count how many lines match the fixture SHA comment pattern (decoy detection)."""
-    return len(
-        re.findall(
-            r"(?m)^# Vendored from gpu-um-tsp docker/Dockerfile\.ge8300-mesa-cross "
-            r"at (?:[0-9a-f]{8}|[0-9a-f]{40})\.$",
-            text,
-        )
-    )
-
-
-def extract_build_arg_sha(text: str) -> str | None:
-    """Extract PF_GPU_UM_SHA default value from the Dockerfile, if present.
-    
-    Looks for: ARG PF_GPU_UM_SHA=<value>
-    Returns None if no default is set (just 'ARG PF_GPU_UM_SHA').
-    """
-    match = re.search(r"(?m)^ARG PF_GPU_UM_SHA=([0-9a-f]+)$", text)
-    return match.group(1) if match else None
-
-
 def validate_path_is_regular_file(path: Path, label: str) -> None:
     """Reject symlinks, FIFOs, devices, and other non-regular files.
     
@@ -259,199 +211,66 @@ def validate_path_is_regular_file(path: Path, label: str) -> None:
         raise ValueError(f"{label} is not a regular file: {path}")
 
 
-def fail(name: str, expected: object, actual: object) -> None:
-    print(f"FAIL: {name}: expected {expected!r}, got {actual!r}", file=sys.stderr)
-
 
 def normalized_commands(text: str) -> str:
     return " ".join(text.replace("\\\n", " ").split())
 
 
-def self_test() -> int:
-    """Hermetic RED→GREEN self-test: prove the guard rejects hostile inputs.
-    
-    Creates temp files with known-bad content, runs the guard against them,
-    and verifies the guard catches each attack. Returns 0 if all attacks are
-    rejected, 1 if any attack passes (false trust).
-    """
-    root = Path(__file__).resolve().parents[2]
-    real_dockerfile = root / "build/Dockerfile.pf"
-    real_fixture = root / "build/tests/fixtures/gpu-um-toolchain-dfdb19f1.Dockerfile"
-    
-    failed = False
-    
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = Path(tmpdir)
-        
-        # --- Gap 1: Decoy SHA comment (live Dockerfile) ---
-        # Attack: prepend a fake comment with the correct SHA before the real one,
-        # then modify the real comment to a different SHA. re.search returns the
-        # first match (the decoy), so the test would pass if we only checked the SHA.
-        decoy_dockerfile = tmp / "decoy.Dockerfile"
-        dockerfile_text = real_dockerfile.read_text()
-        decoy_text = (
-            f"# docker/Dockerfile.ge8300-mesa-cross at {PINNED_GPU_UM_SHA}. Do NOT add\n"
-            + dockerfile_text.replace(
-                f"# docker/Dockerfile.ge8300-mesa-cross at {PINNED_GPU_UM_SHA}. Do NOT add",
-                "# docker/Dockerfile.ge8300-mesa-cross at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef. Do NOT add",
-            )
+
+def recipe_arg(text: str) -> str:
+    """The single `ARG PF_GPU_UM_TOOLCHAIN_RECIPE_SHA256=<64hex>` default."""
+    lines = [match.group(0) for match in ANY_RECIPE_ARG_LINE.finditer(text)]
+    if len(lines) != 1:
+        raise ValueError(
+            f"expected exactly one ARG {RECIPE_ARG} line, found {len(lines)} (ambiguous)"
         )
-        decoy_dockerfile.write_text(decoy_text)
-        try:
-            validate_path_is_regular_file(decoy_dockerfile, "decoy dockerfile")
-            text = decoy_dockerfile.read_text()
-            count = count_dockerfile_source_sha_matches(text)
-            if count != 1:
-                print(f"SELF-TEST PASS: decoy SHA comment detected ({count} matches, expected 1)")
-            else:
-                print("SELF-TEST FAIL: decoy SHA comment not detected (1 match — false trust)")
-                failed = True
-        except ValueError as error:
-            print(f"SELF-TEST FAIL: decoy dockerfile rejected: {error}")
-            failed = True
-        
-        # --- Gap 1b: Decoy SHA comment (fixture) ---
-        decoy_fixture = tmp / "decoy-fixture.Dockerfile"
-        fixture_text = real_fixture.read_text()
-        decoy_fixture_text = (
-            f"# Vendored from gpu-um-tsp docker/Dockerfile.ge8300-mesa-cross at {PINNED_GPU_UM_SHA}.\n"
-            + fixture_text
-        )
-        decoy_fixture.write_text(decoy_fixture_text)
-        try:
-            validate_path_is_regular_file(decoy_fixture, "decoy fixture")
-            text = decoy_fixture.read_text()
-            count = count_fixture_source_sha_matches(text)
-            if count != 1:
-                print(f"SELF-TEST PASS: decoy fixture SHA comment detected ({count} matches, expected 1)")
-            else:
-                print("SELF-TEST FAIL: decoy fixture SHA comment not detected (1 match — false trust)")
-                failed = True
-        except ValueError as error:
-            print(f"SELF-TEST FAIL: decoy fixture rejected: {error}")
-            failed = True
-        
-        # --- Gap 2: SHA comment vs build arg mismatch ---
-        # Attack: leave the comment at the pinned SHA, but set a different default
-        # in the ARG line. The test validates the comment but not the build arg.
-        # This is a documentation-vs-execution gap. We detect it by extracting both.
-        mismatch_dockerfile = tmp / "mismatch.Dockerfile"
-        mismatch_text = dockerfile_text.replace(
-            "ARG PF_GPU_UM_SHA\n",
-            f"ARG PF_GPU_UM_SHA=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n",
-            1,  # Replace only the first occurrence
-        )
-        mismatch_dockerfile.write_text(mismatch_text)
-        try:
-            text = mismatch_dockerfile.read_text()
-            comment_sha = dockerfile_source_sha(text)
-            build_arg_sha = extract_build_arg_sha(text)
-            if build_arg_sha is not None and build_arg_sha != comment_sha:
-                print(f"SELF-TEST PASS: build arg SHA mismatch detected (comment={comment_sha[:12]}..., arg={build_arg_sha[:12]}...)")
-            elif build_arg_sha is None:
-                print("SELF-TEST PASS: no build arg default (accepted — runtime validation)")
-            else:
-                print("SELF-TEST FAIL: build arg SHA mismatch not detected (false trust)")
-                failed = True
-        except ValueError as error:
-            print(f"SELF-TEST FAIL: mismatch dockerfile rejected: {error}")
-            failed = True
-        
-        # --- Gap 3: Symlink at fixture/dockerfile path ---
-        # Attack: replace the fixture with a symlink to attacker-controlled content.
-        # read_text() follows symlinks, bypassing the guard.
-        symlink_fixture = tmp / "symlink-fixture.Dockerfile"
-        attacker_content = tmp / "attacker.Dockerfile"
-        attacker_content.write_text("# Malicious content\n")
-        symlink_fixture.symlink_to(attacker_content)
-        try:
-            validate_path_is_regular_file(symlink_fixture, "symlink fixture")
-            print("SELF-TEST FAIL: symlink fixture not rejected (false trust)")
-            failed = True
-        except ValueError as error:
-            print(f"SELF-TEST PASS: symlink fixture rejected: {error}")
-        
-        # --- Gap 3b: Non-regular file (FIFO) ---
-        # Attack: replace the fixture with a FIFO. read_text() would block.
-        fifo_fixture = tmp / "fifo-fixture.Dockerfile"
-        try:
-            os.mkfifo(fifo_fixture)
-            try:
-                validate_path_is_regular_file(fifo_fixture, "FIFO fixture")
-                print("SELF-TEST FAIL: FIFO fixture not rejected (false trust)")
-                failed = True
-            except ValueError as error:
-                print(f"SELF-TEST PASS: FIFO fixture rejected: {error}")
-        except OSError as error:
-            print(f"SELF-TEST SKIP: could not create FIFO: {error}")
-    
-    if failed:
-        print("SELF-TEST: some attacks passed (false trust)")
-        return 1
-    print("SELF-TEST: all attacks rejected")
-    return 0
+    match = RECIPE_ARG_LINE.match(lines[0])
+    if not match:
+        raise ValueError(f"ARG {RECIPE_ARG} line is not '={{64 lowercase hex}}': {lines[0]!r}")
+    return match.group(1)
 
 
-def main() -> int:
-    root = Path(__file__).resolve().parents[2]
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--dockerfile", type=Path, default=root / "build/Dockerfile.pf")
-    parser.add_argument(
-        "--fixture",
-        type=Path,
-        default=root / "build/tests/fixtures/gpu-um-toolchain-dfdb19f1.Dockerfile",
-    )
-    parser.add_argument("--source-sha", default=PINNED_GPU_UM_SHA)
-    parser.add_argument(
-        "--self-test",
-        action="store_true",
-        help="Run hermetic RED→GREEN self-test proving the guard rejects hostile inputs",
-    )
-    args = parser.parse_args()
-    
-    if args.self_test:
-        return self_test()
+def guard_script(text: str) -> str:
+    """The guard stage's RUN heredoc body, exactly as BuildKit would run it."""
+    body = stage(text, GUARD_STAGE)
+    match = re.search(rf"(?ms)^RUN <<'{GUARD_HEREDOC}'\n(.*?)^{GUARD_HEREDOC}$", body)
+    if not match:
+        raise ValueError(f"{GUARD_STAGE}: RUN <<'{GUARD_HEREDOC}' heredoc not found")
+    return match.group(1)
 
+
+def run_guard(script: str, recipe: bytes, vendored: str) -> subprocess.CompletedProcess:
+    """Execute the guard RUN in a temp WORKDIR holding `recipe` (no network, no docker)."""
+    with tempfile.TemporaryDirectory(prefix="pf-gpu-um-recipe-guard-") as workdir:
+        Path(workdir, GUARD_RECIPE).write_bytes(recipe)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), RECIPE_ARG: vendored}
+        return subprocess.run(
+            ["/bin/sh", "-c", script], cwd=workdir, env=env,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+
+
+def check(dockerfile: Path, fixture: Path) -> list[str]:
+    """Every failure, as `name: expected X, got Y` lines (empty list == PASS)."""
     try:
-        # Validate paths are regular files (reject symlinks, FIFOs, devices)
-        validate_path_is_regular_file(args.dockerfile, "dockerfile")
-        validate_path_is_regular_file(args.fixture, "fixture")
-        
-        dockerfile_text = args.dockerfile.read_text()
-        
-        # Detect decoy SHA comments (multiple matches indicate an attack)
-        live_sha_count = count_dockerfile_source_sha_matches(dockerfile_text)
-        if live_sha_count != 1:
-            raise ValueError(
-                f"expected exactly one live SHA comment, found {live_sha_count} "
-                "(decoy comment attack detected)"
-            )
-        
+        validate_path_is_regular_file(dockerfile, "dockerfile")
+        validate_path_is_regular_file(fixture, "fixture")
+        dockerfile_text = dockerfile.read_text()
+        fixture_bytes = fixture.read_bytes()
+        fixture_text = fixture_bytes.decode()
+        vendored = recipe_arg(dockerfile_text)
         actual = stage(dockerfile_text, "gpu-um-toolchain")
-        fixture_text = args.fixture.read_text()
-        
-        fixture_sha_count = count_fixture_source_sha_matches(fixture_text)
-        if fixture_sha_count != 1:
-            raise ValueError(
-                f"expected exactly one fixture SHA comment, found {fixture_sha_count} "
-                "(decoy comment attack detected)"
-            )
-        
+        guard = stage(dockerfile_text, GUARD_STAGE)
+        guard_script(dockerfile_text)
         expected = stage(fixture_text, "toolchain")
-        
-        # Detect build arg SHA mismatch (documentation vs execution gap)
-        build_arg_sha = extract_build_arg_sha(dockerfile_text)
-        if build_arg_sha is not None:
-            comment_sha = dockerfile_source_sha(dockerfile_text)
-            if build_arg_sha != comment_sha:
-                raise ValueError(
-                    f"build arg SHA mismatch: comment says {comment_sha}, "
-                    f"but ARG PF_GPU_UM_SHA defaults to {build_arg_sha}"
-                )
-        
         checks = [
-            ("live source pin", args.source_sha, dockerfile_source_sha(dockerfile_text)),
-            ("fixture source pin", args.source_sha, fixture_source_sha(fixture_text)),
+            ("fixture sha256 vs ARG " + RECIPE_ARG, vendored,
+             hashlib.sha256(fixture_bytes).hexdigest()),
+            ("recipe guard copies the producer recipe from gpu-um-src", 1,
+             len(GUARD_SOURCE_COPY.findall(guard))),
+            ("recipe guard FATAL message", True, GUARD_FATAL in guard),
+            ("gpu-um-toolchain depends on the recipe guard", 1,
+             len(GUARD_DEPENDENCY.findall(actual))),
             ("base image", base_image(expected), base_image(actual)),
             ("sed strip expression", sed_strip(expected), sed_strip(actual)),
             (
@@ -467,43 +286,172 @@ def main() -> int:
         ]
         expected_env = mesa_env(expected)
         actual_env = mesa_env(actual)
+        expected_stanza = [REVIEWED_HTTPS_STANZA.get(line, line) for line in arm64_stanza(expected)]
+        actual_stanza = arm64_stanza(actual)
         normalized_dockerfile = normalized_commands(dockerfile_text)
-    except (OSError, ValueError) as error:
-        print(f"FAIL: {error}", file=sys.stderr)
-        return 1
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        return [str(error)]
 
-    failed = False
-    for name, wanted, got in checks:
-        if wanted != got:
-            fail(name, wanted, got)
-            failed = True
-
+    failures = [
+        f"{name}: expected {wanted!r}, got {got!r}"
+        for name, wanted, got in checks
+        if wanted != got
+    ]
     for name in sorted(expected_env.keys() | actual_env.keys()):
         wanted = expected_env.get(name, "<missing>")
         got = actual_env.get(name, "<missing>")
         if wanted != got:
-            fail(f"ENV {name}", wanted, got)
-            failed = True
-
+            failures.append(f"ENV {name}: expected {wanted!r}, got {got!r}")
     for name, command in INSTALLED_REPRO_CONTRACT.items():
         if command not in normalized_dockerfile:
-            fail(name, "present", "missing")
-            failed = True
-
-    expected_stanza = [REVIEWED_HTTPS_STANZA.get(line, line) for line in arm64_stanza(expected)]
-    actual_stanza = arm64_stanza(actual)
+            failures.append(f"{name}: expected 'present', got 'missing'")
     for line_number, (wanted, got) in enumerate(
         itertools.zip_longest(expected_stanza, actual_stanza, fillvalue="<missing>"), 1
     ):
         if wanted != got:
-            fail(f"arm64 stanza line {line_number}", wanted, got)
-            failed = True
+            failures.append(f"arm64 stanza line {line_number}: expected {wanted!r}, got {got!r}")
+    return failures
+
+
+def self_test() -> int:
+    """Hermetic red-first controls: each hostile input must be rejected, the real one passes.
+
+    PIN-2 list: (1) a fixture whose sha256 differs from the ARG; (2) two ARG lines;
+    (3) a changed load-bearing toolchain line; (4) the guard RUN executed against a
+    matching recipe (passes) and a mutated one (FATAL); (5) no 40-hex commit sha in the
+    gpu-um toolchain tests. Plus symlink / FIFO fixtures and a dropped guard dependency.
+    """
+    failed = False
+
+    def expect(label: str, ok: bool, detail: str) -> None:
+        nonlocal failed
+        print(f"SELF-TEST {'PASS' if ok else 'FAIL'}: {label}: {detail}")
+        failed = failed or not ok
+
+    def expect_rejected(label: str, failures: list[str], needle: str) -> None:
+        hit = [line for line in failures if needle in line]
+        expect(label, bool(hit), hit[0] if hit else f"not rejected (got {failures!r})")
+
+    dockerfile_text = DEFAULT_DOCKERFILE.read_text()
+    fixture_bytes = DEFAULT_FIXTURE.read_bytes()
+    real = check(DEFAULT_DOCKERFILE, DEFAULT_FIXTURE)
+    expect("real Dockerfile.pf + fixture accepted", real == [], repr(real) if real else "ok")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+
+        def write(name: str, data: str | bytes) -> Path:
+            path = tmp / name
+            if isinstance(data, bytes):
+                path.write_bytes(data)
+            else:
+                path.write_text(data)
+            return path
+
+        # (1) The fixture is not the recipe the ARG names.
+        mismatched = write("mismatched-fixture.Dockerfile", fixture_bytes + b"# drift\n")
+        expect_rejected("(1) fixture sha256 differs from the ARG",
+                        check(DEFAULT_DOCKERFILE, mismatched), "fixture sha256 vs ARG")
+
+        # (2) A second ARG line makes the mirrored value ambiguous, even with the same value.
+        arg_line = ANY_RECIPE_ARG_LINE.search(dockerfile_text).group(0)
+        two_args = write("two-args.Dockerfile", f"{arg_line}\n" + dockerfile_text)
+        expect_rejected("(2) two ARG lines", check(two_args, DEFAULT_FIXTURE),
+                        "expected exactly one ARG")
+        bare_extra = write("bare-arg.Dockerfile",
+                           dockerfile_text.replace(arg_line, f"{arg_line}\nARG {RECIPE_ARG}", 1))
+        expect_rejected("(2b) an extra bare ARG line", check(bare_extra, DEFAULT_FIXTURE),
+                        "expected exactly one ARG")
+
+        # (3) A changed load-bearing toolchain line.
+        toolchain = stage(dockerfile_text, "gpu-um-toolchain")
+        package = "  libdrm-dev:arm64 \\\n"  # in the producer's apt set
+        if package not in toolchain:
+            expect("(3) load-bearing mutation target present", False, f"{package.strip()} not found")
+        else:
+            changed = write("changed-line.Dockerfile", dockerfile_text.replace(
+                toolchain, toolchain.replace(package, "  libdrm2:arm64 \\\n", 1), 1))
+            expect_rejected("(3) changed load-bearing toolchain line (apt package)",
+                            check(changed, DEFAULT_FIXTURE), "apt packages missing")
+        changed_base = write("changed-base.Dockerfile", dockerfile_text.replace(
+            toolchain, re.sub(r"^FROM \S+ AS", "FROM ubuntu:24.04 AS", toolchain, count=1), 1))
+        expect_rejected("(3b) changed load-bearing toolchain line (base image)",
+                        check(changed_base, DEFAULT_FIXTURE), "base image")
+
+        # The toolchain stage no longer waits for the guard.
+        undepended = write("no-guard-dependency.Dockerfile", GUARD_DEPENDENCY.sub(
+            "# guard dependency removed", dockerfile_text, count=1))
+        expect_rejected("toolchain stage without the guard dependency",
+                        check(undepended, DEFAULT_FIXTURE), "depends on the recipe guard")
+
+        # Symlink / FIFO fixture paths.
+        target = write("attacker.Dockerfile", fixture_bytes)
+        link = tmp / "symlink-fixture.Dockerfile"
+        link.symlink_to(target)
+        expect_rejected("symlink fixture", check(DEFAULT_DOCKERFILE, link), "is a symlink")
+        fifo = tmp / "fifo-fixture.Dockerfile"
+        try:
+            os.mkfifo(fifo)
+        except OSError as error:
+            print(f"SELF-TEST SKIP: could not create FIFO: {error}")
+        else:
+            expect_rejected("FIFO fixture", check(DEFAULT_DOCKERFILE, fifo), "not a regular file")
+
+    # (4) Negative control: execute the guard stage's own RUN.
+    script = guard_script(dockerfile_text)
+    vendored = recipe_arg(dockerfile_text)
+    good = run_guard(script, fixture_bytes, vendored)
+    expect("(4a) guard RUN passes on the matching recipe",
+           good.returncode == 0 and f"recipe sha256={vendored}" in good.stdout,
+           f"rc={good.returncode} {good.stdout.strip()!r}")
+    mutated_bytes = fixture_bytes.replace(b"llvm", b"LLVM", 1)
+    mutated_sha = hashlib.sha256(mutated_bytes).hexdigest()
+    bad = run_guard(script, mutated_bytes, vendored)
+    wanted = (f"{GUARD_FATAL}: vendored={vendored} source={mutated_sha}; "
+              "re-vendor build/Dockerfile.pf")
+    expect("(4b) guard RUN fails on a mutated recipe",
+           mutated_sha != vendored and bad.returncode != 0 and wanted in bad.stderr,
+           f"rc={bad.returncode} {bad.stderr.strip()!r}")
+    empty = run_guard(script, fixture_bytes, "")
+    expect("(4c) guard RUN fails with an empty ARG",
+           empty.returncode != 0 and GUARD_FATAL in empty.stderr,
+           f"rc={empty.returncode} {empty.stderr.strip()!r}")
+
+    # (5) No gpu-um commit sha in the gpu-um toolchain tests (a 40-hex run on its own).
+    for path in (Path(__file__).resolve(), DEFAULT_FIXTURE):
+        shas = sorted(set(re.findall(r"\b[0-9a-f]{40}\b", path.read_text())))
+        expect(f"(5) no 40-hex commit sha in {path.name}", shas == [],
+               repr(shas) if shas else "none")
 
     if failed:
+        print("SELF-TEST: some hostile inputs were accepted (false trust)")
         return 1
+    print("SELF-TEST: all hostile inputs rejected; guard RUN passes on the recipe and fails on drift")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dockerfile", type=Path, default=DEFAULT_DOCKERFILE)
+    parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run the hermetic red-first controls (hostile inputs + guard RUN negative control)",
+    )
+    args = parser.parse_args()
+    if args.self_test:
+        return self_test()
+
+    failures = check(args.dockerfile, args.fixture)
+    for line in failures:
+        print(f"FAIL: {line}", file=sys.stderr)
+    if failures:
+        return 1
+    vendored = recipe_arg(args.dockerfile.read_text())
     print(
-        "PASS: gpu-um-toolchain matches pinned gpu-um-tsp "
-        f"{args.source_sha} live annotation and load-bearing lines"
+        "PASS: gpu-um-toolchain matches the producer recipe "
+        f"sha256={vendored} (fixture, single ARG, recipe guard, load-bearing lines)"
     )
     return 0
 
