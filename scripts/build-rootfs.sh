@@ -2100,6 +2100,7 @@ if [ "${VARIANT}" = dev ] && [ "${PF_DEVICE_ID}" = a133-open-7x-gpu-cts ]; then
         -o "${PF_GPU_HANG_BIN}" \
         "${PF_GPU_HANG_SRC_DIR}/src/main.c" \
         "${PF_GPU_HANG_SRC_DIR}/src/report.c" \
+        "${PF_GPU_HANG_SRC_DIR}/src/orchestrate.c" \
         -lm -ldl
     # Debug info (cr-symbols): finalize-elf-debuginfo splits it into the build-id
     # symbol store and strips the shipped binary right before ext4 assembly.
