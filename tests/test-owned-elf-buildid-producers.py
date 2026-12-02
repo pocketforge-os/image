@@ -60,8 +60,8 @@ def verify(dockerfile: str, rootfs: str, finalizer: str, steamlink_builder: str)
         ),
     }
     missing = [name for name, (text, needle) in required.items() if needle not in text]
-    if rootfs.count('"${BUILD_ID_LDFLAG}"') != 4:
-        missing.append("four direct rootfs ARM GCC links")
+    if rootfs.count('"${BUILD_ID_LDFLAG}"') != 5:
+        missing.append("five direct rootfs ARM GCC links")
     if 'BUILD_ID_LDFLAG="-Wl,--build-id=sha1"' not in rootfs:
         missing.append("rootfs central C linker flag")
     if dockerfile.count(
