@@ -23,12 +23,15 @@ CURDIR_ABS := $(shell pwd)
 WORK       := $(CURDIR_ABS)/work
 
 # ---- hermetic build-file tests ----------------------------------------------
-.PHONY: test-app-runtime-root test-cts-bundle-image test-gles32-candidate-profile test-dockerfile-pf-transforms test-kernel-build-identity test-memory-policy
+.PHONY: test-app-runtime-root test-cts-bundle-image test-gles32-candidate-profile test-pf-gpu-hang test-dockerfile-pf-transforms test-kernel-build-identity test-memory-policy
 test-app-runtime-root:
 	@tests/test-app-runtime-root.sh
 
 test-cts-bundle-image:
 	@tests/test-cts-bundle-image.sh
+
+test-pf-gpu-hang:
+	@tests/test-pf-gpu-hang.sh
 
 test-gles32-candidate-profile:
 	@tests/test-gles32-candidate-profile.sh
