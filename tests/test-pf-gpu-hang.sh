@@ -311,6 +311,192 @@ if seen != set(expected):
     sys.exit(f"missing classification rows: {sorted(set(expected) - seen)}")
 PY
 
+# (a3) Hang/follow-up orchestration. The hang runs in a forked child and the
+# follow-up runs in the parent in a fresh EGL/device session (device loss is
+# sticky for the session that saw it). A GPU-free driver supplies fake ops:
+# the fake "session" is a process-global flag standing in for EGL display +
+# kernel contexts, so state leaking from the hang phase into the follow-up
+# is visible, and a child that crashes, vanishes or hangs is simulated.
+cat > "${scratch}/orchestrate-driver.c" <<'ORCH_EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "orchestrate.h"
+#include "report.h"
+
+enum child_mode { CHILD_RESULT, CHILD_SETUP_FAIL, CHILD_ABORT, CHILD_EXIT_SILENT, CHILD_SLEEP };
+
+struct fake {
+    enum child_mode mode;
+    enum pf_hang_status status;
+    bool returned;
+    double seconds;
+    /* parent-side observations */
+    bool session_open;       /* fake EGL display initialised in THIS process */
+    int followup_calls;
+    bool followup_saw_open_session;
+    pid_t parent_pid;
+};
+
+static bool fake_run_hang(void *ctx, struct pf_hang_child_result *out)
+{
+    struct fake *fake = ctx;
+
+    fake->session_open = true; /* child-side EGL init; sticky device loss */
+    switch (fake->mode) {
+    case CHILD_SETUP_FAIL:
+        return false;
+    case CHILD_ABORT:
+        abort();
+    case CHILD_EXIT_SILENT:
+        _exit(0);
+    case CHILD_SLEEP:
+        for (;;) {
+            sleep(1000);
+        }
+    case CHILD_RESULT:
+        break;
+    }
+    out->setup_ok = true;
+    out->status = fake->status;
+    out->returned = fake->returned;
+    out->submit_to_return_s = fake->seconds;
+    return true;
+}
+
+static bool fake_run_followup(void *ctx, struct pf_hang_report *report)
+{
+    struct fake *fake = ctx;
+
+    fake->followup_calls++;
+    if (fake->session_open) {
+        fake->followup_saw_open_session = true;
+    }
+    fake->session_open = true; /* fresh init in the parent */
+    report->followup_dispatched = true;
+    memcpy(report->actual, report->expected, sizeof report->actual);
+    report->followup_verified = true;
+    return true;
+}
+
+static void run_case(const char *name, enum child_mode mode,
+                     enum pf_hang_status status, bool returned,
+                     double seconds, unsigned timeout_s)
+{
+    struct fake fake;
+    struct pf_hang_ops ops;
+    struct pf_hang_report report;
+    char buffer[512];
+    time_t started = time(NULL);
+    int rc;
+
+    memset(&fake, 0, sizeof fake);
+    fake.mode = mode;
+    fake.status = status;
+    fake.returned = returned;
+    fake.seconds = seconds;
+    fake.parent_pid = getpid();
+    ops.ctx = &fake;
+    ops.run_hang = fake_run_hang;
+    ops.run_followup = fake_run_followup;
+
+    memset(&report, 0, sizeof report);
+    report.status = PF_HANG_STATUS_ERROR;
+    report.expected[0] = 1;
+    report.expected[1] = 2;
+    report.expected[2] = 3;
+    report.expected[3] = 4;
+
+    rc = pf_hang_orchestrate(&ops, &report, timeout_s);
+    printf("CASE %s rc=%d followup_calls=%d reused_session=%d elapsed=%ld\n",
+           name, rc, fake.followup_calls,
+           fake.followup_saw_open_session ? 1 : 0,
+           (long)(time(NULL) - started));
+    if (pf_hang_report_format(&report, buffer, sizeof buffer) < 0) {
+        exit(2);
+    }
+    fputs(buffer, stdout);
+    fflush(stdout);
+}
+
+int main(void)
+{
+    run_case("lost", CHILD_RESULT, PF_HANG_STATUS_CONTEXT_LOST, true, 62.5, 30);
+    run_case("ok", CHILD_RESULT, PF_HANG_STATUS_OK, true, 1.25, 30);
+    run_case("setup-fail", CHILD_SETUP_FAIL, PF_HANG_STATUS_ERROR, false, 0.0, 30);
+    run_case("crash", CHILD_ABORT, PF_HANG_STATUS_OK, true, 3.0, 30);
+    run_case("silent-exit", CHILD_EXIT_SILENT, PF_HANG_STATUS_OK, true, 3.0, 30);
+    run_case("timeout", CHILD_SLEEP, PF_HANG_STATUS_OK, true, 3.0, 1);
+    return 0;
+}
+ORCH_EOF
+
+cc -std=c11 -Wall -Wextra -Werror -I"${app}/src" \
+    -o "${scratch}/orchestrate-driver" \
+    "${scratch}/orchestrate-driver.c" "${app}/src/orchestrate.c" \
+    "${app}/src/report.c"
+# The driver may die in a case (that is what the python check reports).
+timeout 60 "${scratch}/orchestrate-driver" > "${scratch}/orchestrate.out" 2>/dev/null || true
+
+python3 -I - "${scratch}/orchestrate.out" <<'PY'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    lines = [line for line in handle.read().splitlines() if line.strip()]
+cases = {}
+for head, body in zip(lines[0::2], lines[1::2]):
+    match = re.fullmatch(
+        r"CASE (\S+) rc=(\d+) followup_calls=(\d+) reused_session=(\d) elapsed=(\d+)",
+        head)
+    if not match:
+        sys.exit(f"malformed case line: {head!r}")
+    cases[match.group(1)] = (int(match.group(2)), int(match.group(3)),
+                             int(match.group(4)), int(match.group(5)),
+                             json.loads(body))
+
+def need(name, rc, calls, status, returned):
+    if name not in cases:
+        sys.exit(f"{name}: no result (the driver died before reaching it)")
+    got_rc, got_calls, reused, elapsed, doc = cases[name]
+    if reused:
+        sys.exit(f"{name}: follow-up saw the hang phase's EGL session; it must init fresh")
+    if got_rc != rc:
+        sys.exit(f"{name}: rc={got_rc}, want {rc}")
+    if got_calls != calls:
+        sys.exit(f"{name}: follow-up ran {got_calls} times, want {calls}")
+    if doc["hang"]["status"] != status or doc["hang"]["returned"] is not returned:
+        sys.exit(f"{name}: hang={doc['hang']}, want status={status} returned={returned}")
+    if (calls == 1) != doc["followup"]["dispatched"]:
+        sys.exit(f"{name}: followup.dispatched={doc['followup']['dispatched']}")
+    return doc
+
+doc = need("lost", 0, 1, "context_lost", True)
+if doc["hang"]["submit_to_return_s"] != 62.5 or doc["followup"]["verified"] is not True:
+    sys.exit(f"lost: child's hang result or parent follow-up lost: {doc}")
+doc = need("ok", 0, 1, "ok", True)
+if doc["hang"]["submit_to_return_s"] != 1.25:
+    sys.exit(f"ok: submit_to_return_s={doc['hang']['submit_to_return_s']}")
+need("setup-fail", 1, 0, "error", False)
+for name in ("crash", "silent-exit", "timeout"):
+    # A child without a result is an error, never the fake's "ok"; the
+    # follow-up still runs in the parent to show the device state.
+    need(name, 1, 1, "error", False)
+if len(cases) != 6:
+    sys.exit(f"expected 6 cases, got {len(cases)}")
+if cases["timeout"][3] > 20:
+    sys.exit(f"timeout: took {cases['timeout'][3]} s for a 1 s limit")
+PY
+
 # (b) Compile the full binary on the host against the vendored Khronos headers.
 # Compile only: never execute it, because a host libEGL could run the hang on a
 # software rasterizer.
