@@ -23,7 +23,7 @@ fail() {
 # (a) The report emitter is a pure formatter: a host driver links report.c
 # alone (no EGL/GLES, no -ldl) and every emitted object is checked against the
 # device binary contract from tests/pf-test/gpu-hang-recovery/README.md.
-for required in src/main.c src/report.c src/report.h include/VENDORED; do
+for required in src/main.c src/report.c src/report.h src/orchestrate.c src/orchestrate.h include/VENDORED; do
     [ -f "${app}/${required}" ] || fail "missing ${app}/${required}"
 done
 for header in EGL/egl.h EGL/eglext.h EGL/eglplatform.h \
@@ -503,7 +503,7 @@ PY
 cc -std=c11 -Wall -Wextra -Werror \
     -I"${app}/include" -I"${app}/src" \
     -o "${scratch}/pf-gpu-hang-host" \
-    "${app}/src/main.c" "${app}/src/report.c" \
+    "${app}/src/main.c" "${app}/src/report.c" "${app}/src/orchestrate.c" \
     -lm -ldl
 if readelf -d "${scratch}/pf-gpu-hang-host" \
         | grep -Eq 'NEEDED.*(libEGL|libGLES)'; then
@@ -762,6 +762,8 @@ grep -F -- '-I"${PF_GPU_HANG_SRC_DIR}/include"' "${rootfs_builder}" >/dev/null \
     || fail 'build-rootfs.sh cross build lacks the vendored include dir'
 grep -F -- '"${PF_GPU_HANG_SRC_DIR}/src/report.c"' "${rootfs_builder}" >/dev/null \
     || fail 'build-rootfs.sh cross build lacks src/report.c'
+grep -F -- '"${PF_GPU_HANG_SRC_DIR}/src/orchestrate.c"' "${rootfs_builder}" >/dev/null \
+    || fail 'build-rootfs.sh cross build lacks src/orchestrate.c'
 grep -F -- '-lm -ldl' "${rootfs_builder}" >/dev/null \
     || fail 'build-rootfs.sh pf-gpu-hang cross build must link only libc/libm/libdl'
 grep -F 'export PF_GPU_HANG_BIN' "${rootfs_builder}" >/dev/null \

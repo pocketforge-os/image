@@ -32,18 +32,22 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl31.h>
 #include <GLES2/gl2ext.h>
 
+#include "orchestrate.h"
 #include "report.h"
 
 #define HANG_WAIT_SLICE_NS 1000000000ULL
 #define HANG_WAIT_CAP_S 110
 #define FOLLOWUP_WAIT_SLICE_NS 1000000000ULL
 #define FOLLOWUP_WAIT_CAP_S 10
+/* Hang wait cap plus setup/teardown slack for the forked child. */
+#define HANG_CHILD_TIMEOUT_S (HANG_WAIT_CAP_S + 40)
 
 struct egl_api {
     PFNEGLGETPROCADDRESSPROC GetProcAddress;
@@ -601,26 +605,54 @@ static void emit_report(const struct pf_hang_report *report)
     fflush(stdout);
 }
 
-int main(void)
-{
-    struct pf_hang_report report;
-    EGLDisplay display = EGL_NO_DISPLAY;
-    EGLConfig config = EGL_NO_CONFIG_KHR;
-    EGLContext context = EGL_NO_CONTEXT;
-    bool display_initialized = false;
-    bool robust = false;
-    bool context_current = false;
-    int rc = 1;
+/* One EGL display + ES 3.1 context. Opened fresh in each process/phase. */
+struct session {
+    EGLDisplay display;
+    EGLContext context;
+    bool display_initialized;
+    bool context_current;
+    bool robust;
+};
 
-    memset(&report, 0, sizeof report);
-    report.status = PF_HANG_STATUS_ERROR;
-    report.expected[0] = 1;
-    report.expected[1] = 2;
-    report.expected[2] = 3;
-    report.expected[3] = 4;
+static void session_close(struct session *session)
+{
+    if (session->context_current) {
+        egl.MakeCurrent(session->display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                        EGL_NO_CONTEXT);
+        session->context_current = false;
+    }
+    if (session->context != EGL_NO_CONTEXT) {
+        egl.DestroyContext(session->display, session->context);
+        session->context = EGL_NO_CONTEXT;
+    }
+    if (session->display_initialized) {
+        egl.Terminate(session->display);
+        session->display_initialized = false;
+    }
+    if (gles_library != NULL) {
+        dlclose(gles_library);
+        gles_library = NULL;
+    }
+    if (egl_library != NULL) {
+        dlclose(egl_library);
+        egl_library = NULL;
+    }
+}
+
+/* Loads the libraries and brings up a current context; false on any failure
+ * (the caller must still session_close). */
+static bool session_open(struct session *session, const char *phase)
+{
+    EGLConfig config;
+
+    memset(session, 0, sizeof *session);
+    session->display = EGL_NO_DISPLAY;
+    session->context = EGL_NO_CONTEXT;
+    fprintf(stderr, "pf-gpu-hang: %s: opening a fresh EGL session (pid %ld)\n",
+            phase, (long)getpid());
 
     if (!load_libraries()) {
-        goto finish;
+        return false;
     }
 
     /*
@@ -647,52 +679,54 @@ int main(void)
             client_ok = false;
         }
         if (!client_ok) {
-            goto finish;
+            return false;
         }
     }
 
-    display = egl.GetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
-                                     EGL_DEFAULT_DISPLAY, NULL);
-    if (display == EGL_NO_DISPLAY) {
+    session->display = egl.GetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
+                                              EGL_DEFAULT_DISPLAY, NULL);
+    if (session->display == EGL_NO_DISPLAY) {
         fprintf(stderr, "pf-gpu-hang: eglGetPlatformDisplayEXT(surfaceless) failed\n");
-        goto finish;
+        return false;
     }
     {
         EGLint major = 0;
         EGLint minor = 0;
 
-        if (egl.Initialize(display, &major, &minor) != EGL_TRUE) {
+        if (egl.Initialize(session->display, &major, &minor) != EGL_TRUE) {
             fprintf(stderr, "pf-gpu-hang: eglInitialize failed: 0x%04x\n", egl.GetError());
-            goto finish;
+            return false;
         }
-        display_initialized = true;
+        session->display_initialized = true;
         fprintf(stderr, "pf-gpu-hang: EGL %d.%d\n", (int)major, (int)minor);
     }
 
-    robust = has_extension(egl.QueryString(display, EGL_EXTENSIONS),
-                           "EGL_EXT_create_context_robustness");
+    session->robust = has_extension(egl.QueryString(session->display, EGL_EXTENSIONS),
+                                    "EGL_EXT_create_context_robustness");
     fprintf(stderr, "pf-gpu-hang: EGL_EXT_create_context_robustness=%s\n",
-            robust ? "yes" : "no");
-    config = pick_config(display);
+            session->robust ? "yes" : "no");
+    config = pick_config(session->display);
     if (egl.BindAPI(EGL_OPENGL_ES_API) != EGL_TRUE) {
         fprintf(stderr, "pf-gpu-hang: eglBindAPI failed: 0x%04x\n", egl.GetError());
-        goto finish;
+        return false;
     }
 
-    context = create_es31_context(display, config, robust);
-    if (context == EGL_NO_CONTEXT) {
-        fprintf(stderr, "pf-gpu-hang: ES 3.1 context creation failed: 0x%04x\n",
-                egl.GetError());
-        goto finish;
+    session->context = create_es31_context(session->display, config, session->robust);
+    if (session->context == EGL_NO_CONTEXT) {
+        fprintf(stderr, "pf-gpu-hang: %s: ES 3.1 context creation failed: 0x%04x\n",
+                phase, egl.GetError());
+        return false;
     }
-    if (egl.MakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context) != EGL_TRUE) {
-        fprintf(stderr, "pf-gpu-hang: eglMakeCurrent failed: 0x%04x\n", egl.GetError());
-        goto finish;
+    if (egl.MakeCurrent(session->display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                        session->context) != EGL_TRUE) {
+        fprintf(stderr, "pf-gpu-hang: %s: eglMakeCurrent failed: 0x%04x\n",
+                phase, egl.GetError());
+        return false;
     }
-    context_current = true;
+    session->context_current = true;
 
-    if (!load_gl_entry_points(robust)) {
-        goto finish;
+    if (!load_gl_entry_points(session->robust)) {
+        return false;
     }
     {
         const GLubyte *version = gl.GetString(GL_VERSION);
@@ -701,51 +735,66 @@ int main(void)
                 version != NULL ? (const char *)version : "<null>");
     }
     drain_gl_errors("context setup");
+    return true;
+}
 
-    if (!run_hang(&report, robust)) {
-        goto finish;
-    }
+/*
+ * Hang phase, run in a forked child before the parent has touched EGL. Device
+ * loss is sticky for the session that observed it, so nothing here may be
+ * reused by the follow-up; the child exits right after reporting.
+ */
+static bool hang_phase(void *ctx, struct pf_hang_child_result *out)
+{
+    struct session session;
+    struct pf_hang_report scratch;
+    bool ok = false;
 
-    /* The hang context is dead by design; the follow-up must use a fresh one. */
-    egl.MakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    context_current = false;
-    egl.DestroyContext(display, context);
-    context = EGL_NO_CONTEXT;
+    (void)ctx;
+    memset(&scratch, 0, sizeof scratch);
+    scratch.status = PF_HANG_STATUS_ERROR;
+    if (session_open(&session, "hang") && run_hang(&scratch, session.robust)) {
+        out->setup_ok = true;
+        out->status = scratch.status;
+        out->returned = scratch.hang_returned;
+        out->submit_to_return_s = scratch.submit_to_return_s;
+        ok = true;
+    }
+    session_close(&session);
+    return ok;
+}
 
-    context = create_es31_context(display, config, robust);
-    if (context == EGL_NO_CONTEXT) {
-        fprintf(stderr, "pf-gpu-hang: follow-up context creation failed: 0x%04x\n",
-                egl.GetError());
-        goto finish;
-    }
-    if (egl.MakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context) != EGL_TRUE) {
-        fprintf(stderr, "pf-gpu-hang: follow-up eglMakeCurrent failed: 0x%04x\n",
-                egl.GetError());
-        goto finish;
-    }
-    context_current = true;
+/* Follow-up phase, run in the parent in its own fresh EGL display/context. */
+static bool followup_phase(void *ctx, struct pf_hang_report *report)
+{
+    struct session session;
+    bool ok;
 
-    if (!run_followup(&report)) {
-        goto finish;
-    }
-    rc = 0;
+    (void)ctx;
+    ok = session_open(&session, "follow-up") && run_followup(report);
+    session_close(&session);
+    return ok;
+}
 
-finish:
-    if (context_current) {
-        egl.MakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    }
-    if (context != EGL_NO_CONTEXT) {
-        egl.DestroyContext(display, context);
-    }
-    if (display_initialized) {
-        egl.Terminate(display);
-    }
-    if (gles_library != NULL) {
-        dlclose(gles_library);
-    }
-    if (egl_library != NULL) {
-        dlclose(egl_library);
-    }
+int main(void)
+{
+    struct pf_hang_report report;
+    struct pf_hang_ops ops;
+    int rc;
+
+    memset(&report, 0, sizeof report);
+    report.status = PF_HANG_STATUS_ERROR;
+    report.expected[0] = 1;
+    report.expected[1] = 2;
+    report.expected[2] = 3;
+    report.expected[3] = 4;
+
+    ops.ctx = NULL;
+    ops.run_hang = hang_phase;
+    ops.run_followup = followup_phase;
+    /* Fork before any EGL init: the parent stays GPU-clean until the child
+     * has reported. */
+    rc = pf_hang_orchestrate(&ops, &report, HANG_CHILD_TIMEOUT_S);
+
     emit_report(&report);
     return rc;
 }
