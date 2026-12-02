@@ -381,6 +381,12 @@ static bool run_hang(struct pf_hang_report *report, bool robust)
     GLsync fence;
     GLenum wait_status = 0;
     bool wait_done = false;
+    GLenum reset = GL_NO_ERROR;
+    GLenum gl_error = GL_NO_ERROR;
+    EGLint egl_error = EGL_SUCCESS;
+    bool reset_seen = false;
+    bool gl_error_seen = false;
+    bool egl_error_seen = false;
     double start;
     double deadline;
     double elapsed;
@@ -422,16 +428,47 @@ static bool run_hang(struct pf_hang_report *report, bool robust)
             break;
         }
         /* GL_TIMEOUT_EXPIRED: a reset usually shows up here before the fence
-         * ever signals, so inspect both the reset status and GL/EGL errors. */
-        if (query_reset_status(robust) != GL_NO_ERROR ||
-            gl.GetError() != GL_NO_ERROR ||
-            egl.GetError() != EGL_SUCCESS) {
-            wait_done = true;
-            break;
+         * ever signals, so inspect both the reset status and GL/EGL errors.
+         * Keep the first non-clean value of each channel: glGetError clears
+         * the flag it returns, and a reset status is reported only once. */
+        {
+            GLenum observed_reset = query_reset_status(robust);
+            GLenum observed_gl = gl.GetError();
+            EGLint observed_egl = egl.GetError();
+
+            if (!reset_seen && observed_reset != GL_NO_ERROR) {
+                reset = observed_reset;
+                reset_seen = true;
+            }
+            if (!gl_error_seen && observed_gl != GL_NO_ERROR) {
+                gl_error = observed_gl;
+                gl_error_seen = true;
+            }
+            if (!egl_error_seen && observed_egl != EGL_SUCCESS) {
+                egl_error = observed_egl;
+                egl_error_seen = true;
+            }
+            if (reset_seen || gl_error_seen || egl_error_seen) {
+                wait_done = true;
+                break;
+            }
         }
         if (monotonic_seconds() >= deadline) {
             break;
         }
+    }
+
+    /* Top up channels not yet observed, exactly once. A reset that has
+     * completed may already read NO_ERROR, and glGetError clears its flag,
+     * so a value captured in the loop is never re-read or overwritten. */
+    if (!reset_seen) {
+        reset = query_reset_status(robust);
+    }
+    if (!gl_error_seen) {
+        gl_error = gl.GetError();
+    }
+    if (!egl_error_seen) {
+        egl_error = egl.GetError();
     }
 
     elapsed = monotonic_seconds() - start;
@@ -440,38 +477,12 @@ static bool run_hang(struct pf_hang_report *report, bool robust)
     }
     report->submit_to_return_s = elapsed;
 
-    /* Classify from fresh state: the wait may have consumed the GL error. */
     {
-        GLenum reset = query_reset_status(robust);
-        GLenum gl_error = gl.GetError();
-        GLenum egl_error = egl.GetError();
+        bool returned = false;
 
-        if (reset == GL_GUILTY_CONTEXT_RESET_KHR ||
-            reset == GL_INNOCENT_CONTEXT_RESET_KHR ||
-            reset == GL_CONTEXT_LOST_KHR) {
-            report->status = PF_HANG_STATUS_CONTEXT_LOST;
-            report->hang_returned = true;
-        } else if (reset == GL_UNKNOWN_CONTEXT_RESET_KHR) {
-            report->status = PF_HANG_STATUS_ERROR;
-            report->hang_returned = true;
-        } else if (gl_error == GL_CONTEXT_LOST_KHR ||
-                   egl_error == EGL_CONTEXT_LOST) {
-            report->status = PF_HANG_STATUS_CONTEXT_LOST;
-            report->hang_returned = true;
-        } else if (gl_error != GL_NO_ERROR || egl_error != EGL_SUCCESS ||
-                   wait_status == GL_WAIT_FAILED) {
-            report->status = PF_HANG_STATUS_ERROR;
-            report->hang_returned = true;
-        } else if (wait_done) {
-            /* The fence signaled without any reset: the job completed. The
-             * asserter fails hang_terminated, which is the honest report. */
-            report->status = PF_HANG_STATUS_OK;
-            report->hang_returned = true;
-        } else {
-            /* The 110 s cap expired under the collector's 120 s budget. */
-            report->status = PF_HANG_STATUS_ERROR;
-            report->hang_returned = false;
-        }
+        report->status = pf_hang_classify(wait_status, wait_done, reset,
+                                          gl_error, egl_error, &returned);
+        report->hang_returned = returned;
     }
 
     gl.DeleteSync(fence);
