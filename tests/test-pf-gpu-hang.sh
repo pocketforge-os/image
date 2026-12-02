@@ -193,6 +193,124 @@ if reports[3]["followup"]["dispatched"] is not False:
     sys.exit("report 3: a setup failure must not claim a dispatched follow-up")
 PY
 
+# (a2) The status mapping is a pure function so the wait loop can keep the
+# first one-shot reset/GL/EGL observation instead of re-reading fresh state.
+# Every contract row is exercised with the real Khronos constants.
+cat > "${scratch}/classify-driver.c" <<'CLASSIFY_EOF'
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include <EGL/egl.h>
+#include <GLES3/gl31.h>
+#include <GLES2/gl2ext.h>
+
+#include "report.h"
+
+struct classify_row {
+    const char *name;
+    uint32_t wait_status;
+    bool wait_done;
+    uint32_t reset;
+    uint32_t gl_error;
+    int32_t egl_error;
+};
+
+int main(void)
+{
+    static const struct classify_row rows[] = {
+        {"guilty-reset", GL_TIMEOUT_EXPIRED, true,
+         GL_GUILTY_CONTEXT_RESET_KHR, GL_NO_ERROR, EGL_SUCCESS},
+        {"innocent-reset", GL_TIMEOUT_EXPIRED, true,
+         GL_INNOCENT_CONTEXT_RESET_KHR, GL_NO_ERROR, EGL_SUCCESS},
+        {"lost-reset", GL_TIMEOUT_EXPIRED, true,
+         GL_CONTEXT_LOST_KHR, GL_NO_ERROR, EGL_SUCCESS},
+        {"unknown-reset", GL_TIMEOUT_EXPIRED, true,
+         GL_UNKNOWN_CONTEXT_RESET_KHR, GL_NO_ERROR, EGL_SUCCESS},
+        {"reset-beats-gl-error", GL_TIMEOUT_EXPIRED, true,
+         GL_GUILTY_CONTEXT_RESET_KHR, GL_OUT_OF_MEMORY, EGL_SUCCESS},
+        {"gl-context-lost", GL_TIMEOUT_EXPIRED, true,
+         GL_NO_ERROR, GL_CONTEXT_LOST_KHR, EGL_SUCCESS},
+        {"egl-context-lost", GL_TIMEOUT_EXPIRED, true,
+         GL_NO_ERROR, GL_NO_ERROR, EGL_CONTEXT_LOST},
+        {"gl-error-observed", GL_TIMEOUT_EXPIRED, true,
+         GL_NO_ERROR, GL_OUT_OF_MEMORY, EGL_SUCCESS},
+        {"egl-error-observed", GL_TIMEOUT_EXPIRED, true,
+         GL_NO_ERROR, GL_NO_ERROR, EGL_BAD_ACCESS},
+        {"wait-failed", GL_WAIT_FAILED, true,
+         GL_NO_ERROR, GL_NO_ERROR, EGL_SUCCESS},
+        {"clean-signaled", GL_CONDITION_SATISFIED, true,
+         GL_NO_ERROR, GL_NO_ERROR, EGL_SUCCESS},
+        {"cap-expired", GL_TIMEOUT_EXPIRED, false,
+         GL_NO_ERROR, GL_NO_ERROR, EGL_SUCCESS},
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        bool returned = false;
+        enum pf_hang_status status = pf_hang_classify(
+            rows[i].wait_status, rows[i].wait_done, rows[i].reset,
+            rows[i].gl_error, rows[i].egl_error, &returned);
+
+        printf("%s %s %d\n", rows[i].name, pf_hang_status_name(status),
+               returned ? 1 : 0);
+    }
+    return 0;
+}
+CLASSIFY_EOF
+
+cc -std=c11 -Wall -Wextra -Werror -I"${app}/include" -I"${app}/src" \
+    -o "${scratch}/classify-driver" \
+    "${scratch}/classify-driver.c" "${app}/src/report.c"
+"${scratch}/classify-driver" > "${scratch}/classify.txt"
+
+python3 -I - "${scratch}/classify.txt" <<'PY'
+import sys
+
+expected = {
+    "guilty-reset": ("context_lost", True),
+    "innocent-reset": ("context_lost", True),
+    "lost-reset": ("context_lost", True),
+    "unknown-reset": ("error", True),
+    "reset-beats-gl-error": ("context_lost", True),
+    "gl-context-lost": ("context_lost", True),
+    "egl-context-lost": ("context_lost", True),
+    "gl-error-observed": ("error", True),
+    "egl-error-observed": ("error", True),
+    "wait-failed": ("error", True),
+    "clean-signaled": ("ok", True),
+    "cap-expired": ("error", False),
+}
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    rows = [line.split() for line in handle if line.strip()]
+if len(rows) != len(expected):
+    sys.exit(f"expected {len(expected)} classification rows, got {len(rows)}")
+
+seen = set()
+for parts in rows:
+    if len(parts) != 3:
+        sys.exit(f"malformed classification row: {parts}")
+    name, status, returned = parts
+    if name not in expected:
+        sys.exit(f"unexpected classification row {name!r}")
+    if name in seen:
+        sys.exit(f"duplicate classification row {name!r}")
+    seen.add(name)
+    if returned not in ("0", "1"):
+        sys.exit(f"{name}: returned must be 0 or 1, got {returned!r}")
+    got_returned = returned == "1"
+    want_status, want_returned = expected[name]
+    if status != want_status or got_returned != want_returned:
+        sys.exit(
+            f"{name}: got ({status}, returned={got_returned}), "
+            f"want ({want_status}, returned={want_returned})"
+        )
+if seen != set(expected):
+    sys.exit(f"missing classification rows: {sorted(set(expected) - seen)}")
+PY
+
 # (b) Compile the full binary on the host against the vendored Khronos headers.
 # Compile only: never execute it, because a host libEGL could run the hang on a
 # software rasterizer.
