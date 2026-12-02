@@ -1541,6 +1541,18 @@ install -m 0755 "/work/src/rootfs-overlay/usr/bin/pf-take-panel" \
     "${ROOTFS}/usr/bin/pf-take-panel"
 fi
 
+# pf-gpu-hang (bd tsp-mc9m.41.924.24.41.16.5.3): the device-side probe for the
+# pf-test gpu-hang-recovery collector (PA #2786). It ships only on the CTS dev
+# image — the same gate as CTS v1 — so normal dev/release images and
+# gpu_model=none never carry it (verify-no-gpu-artifacts.sh enforces none).
+if [ "${POCKETFORGE_VARIANT:-dev}" = dev ] && [ "${PF_DEVICE_ID}" = a133-open-7x-gpu-cts ]; then
+    install -d "${ROOTFS}/opt/pocketforge/bin"
+    install -m 0755 "${PF_GPU_HANG_BIN}" "${ROOTFS}/opt/pocketforge/bin/pf-gpu-hang"
+    echo "[customize] pf-gpu-hang installed: $(du -h "${PF_GPU_HANG_BIN}" | awk '{print $1}') stripped"
+else
+    echo "[customize] pf-gpu-hang NOT-SHIPPED (requires a133-open-7x-gpu-cts dev)"
+fi
+
 if [ "${PF_GPU_MODEL}" = "open" ]; then
     install -D -m 0644 "/work/src/rootfs-overlay/etc/udev/rules.d/70-pocketforge-drm-systemd.rules" \
         "${ROOTFS}/etc/udev/rules.d/70-pocketforge-drm-systemd.rules"
@@ -2068,6 +2080,35 @@ else
     echo "  Display UI build NOT-SHIPPED (display_pipeline=none)"
 fi
 
+# ---- Cross-compile pf-gpu-hang (bd: tsp-mc9m.41.924.24.41.16.5.3) ---------
+# Device-side probe for the pf-test gpu-hang-recovery collector (PA #2786).
+# Same deterministic cross-compile as the animator, but it links only
+# libc/libm/libdl: libEGL.so.1 and libGLESv2.so.2 are dlopen'd at run time, so
+# the cross toolchain needs no Mesa sysroot. The EGL/GLES headers are vendored
+# public Khronos headers (apps/pf-gpu-hang/include/VENDORED). The binary ships
+# only on the a133-open-7x-gpu-cts dev image — the same gate as CTS v1 below.
+PF_GPU_HANG_SRC_DIR="${SRC_DIR}/apps/pf-gpu-hang"
+PF_GPU_HANG_BIN="${WORK}/pf-gpu-hang"
+if [ "${VARIANT}" = dev ] && [ "${PF_DEVICE_ID}" = a133-open-7x-gpu-cts ]; then
+    echo "  Cross-compiling pf-gpu-hang (aarch64)..."
+    "${CROSS_CC}" \
+        -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
+        -std=c11 -static-libgcc \
+        "${BUILD_ID_LDFLAG}" \
+        -I"${PF_GPU_HANG_SRC_DIR}/include" \
+        -I"${PF_GPU_HANG_SRC_DIR}/src" \
+        -o "${PF_GPU_HANG_BIN}" \
+        "${PF_GPU_HANG_SRC_DIR}/src/main.c" \
+        "${PF_GPU_HANG_SRC_DIR}/src/report.c" \
+        -lm -ldl
+    # Debug info (cr-symbols): finalize-elf-debuginfo splits it into the build-id
+    # symbol store and strips the shipped binary right before ext4 assembly.
+    echo "    -> $(du -h "${PF_GPU_HANG_BIN}" | awk '{print $1}') (stripped at finalize)"
+else
+    PF_GPU_HANG_BIN=""
+fi
+export PF_GPU_HANG_BIN
+
 # The recovery executable is built in its own hermetic Docker stage from the
 # platform.lock-selected recovery archive. Do not fall back to a host artifact.
 # OPEN-ONLY (tsp-mc9m.41.924.4 / top-coord RULING B): recovery (F16) is part of the
@@ -2113,7 +2154,7 @@ POCKETFORGE_VARIANT="${VARIANT}" \
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
 mmdebstrap \
     "${MMDEBSTRAP_PASS_OPTS[@]}" \
-    --customize-hook="env POCKETFORGE_VARIANT=${VARIANT} PF_DEVICE_ID=${PF_DEVICE_ID} PF_KERNEL_REPO=${PF_KERNEL_REPO} PF_KERNEL_SHA=${PF_KERNEL_SHA} PF_KERNEL_CAPABILITY_RECEIPT=${PF_KERNEL_CAPABILITY_RECEIPT} PF_GPU_MODEL=${PF_GPU_MODEL} PF_GPU_KM_MODEL=${PF_GPU_KM_MODEL} PF_DISPLAY_PIPELINE=${PF_DISPLAY_PIPELINE} PF_HAS_DISPLAY=${PF_HAS_DISPLAY} KERNEL_MODULES_ROOT=${KERNEL_MODULES_ROOT} KERNEL_POWERVR_FORM=${KERNEL_POWERVR_FORM:-absent} KERNEL_WIFI_FORM=${KERNEL_WIFI_FORM:-absent} PF_BT_ATTACH_BIN=${PF_BT_ATTACH_BIN} PF_ANIMATOR_BIN=${PF_ANIMATOR_BIN} PF_ANIM_FRAMES_DIR=${PF_ANIM_FRAMES_DIR} PF_PLACEHOLDER_BIN=${PF_PLACEHOLDER_BIN} PF_MENU_BIN=${PF_MENU_BIN} PF_RECOVERY_BIN=${PF_RECOVERY_BIN} POOLSUITE_DIR=${POOLSUITE_DIR} GAMESCOPE_DIR=${GAMESCOPE_DIR} PF_GAMESCOPE_MODE=${PF_GAMESCOPE_MODE} PF_GAMESCOPE_PROFILE_CLASS=${PF_GAMESCOPE_PROFILE_CLASS:-} PF_GAMESCOPE_IDENTITY_SHA256=${PF_GAMESCOPE_IDENTITY_SHA256} PF_CTS_BUNDLE_SHA256=${PF_CTS_BUNDLE_SHA256} ${CUSTOMIZE_SCRIPT} \"\$1\"" \
+    --customize-hook="env POCKETFORGE_VARIANT=${VARIANT} PF_DEVICE_ID=${PF_DEVICE_ID} PF_KERNEL_REPO=${PF_KERNEL_REPO} PF_KERNEL_SHA=${PF_KERNEL_SHA} PF_KERNEL_CAPABILITY_RECEIPT=${PF_KERNEL_CAPABILITY_RECEIPT} PF_GPU_MODEL=${PF_GPU_MODEL} PF_GPU_KM_MODEL=${PF_GPU_KM_MODEL} PF_DISPLAY_PIPELINE=${PF_DISPLAY_PIPELINE} PF_HAS_DISPLAY=${PF_HAS_DISPLAY} KERNEL_MODULES_ROOT=${KERNEL_MODULES_ROOT} KERNEL_POWERVR_FORM=${KERNEL_POWERVR_FORM:-absent} KERNEL_WIFI_FORM=${KERNEL_WIFI_FORM:-absent} PF_BT_ATTACH_BIN=${PF_BT_ATTACH_BIN} PF_ANIMATOR_BIN=${PF_ANIMATOR_BIN} PF_ANIM_FRAMES_DIR=${PF_ANIM_FRAMES_DIR} PF_PLACEHOLDER_BIN=${PF_PLACEHOLDER_BIN} PF_MENU_BIN=${PF_MENU_BIN} PF_RECOVERY_BIN=${PF_RECOVERY_BIN} PF_GPU_HANG_BIN=${PF_GPU_HANG_BIN} POOLSUITE_DIR=${POOLSUITE_DIR} GAMESCOPE_DIR=${GAMESCOPE_DIR} PF_GAMESCOPE_MODE=${PF_GAMESCOPE_MODE} PF_GAMESCOPE_PROFILE_CLASS=${PF_GAMESCOPE_PROFILE_CLASS:-} PF_GAMESCOPE_IDENTITY_SHA256=${PF_GAMESCOPE_IDENTITY_SHA256} PF_CTS_BUNDLE_SHA256=${PF_CTS_BUNDLE_SHA256} ${CUSTOMIZE_SCRIPT} \"\$1\"" \
     "${MMDEBSTRAP_DPKG_OPTS[@]}" \
     bookworm \
     "${ROOTFS_TAR}" \

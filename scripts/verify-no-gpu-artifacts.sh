@@ -74,6 +74,7 @@ if [ "${PF_GPU_MODEL:-none}" = "none" ]; then
                 -name 'libvulkan_powervr*' -o \
                 -name 'libsrv_um.so*' -o -name 'libIMGegl.so*' -o \
                 -name 'libSDL3-pocketforge.so*' -o -name 'LICENSE.powervr' -o \
+                -name 'pf-gpu-hang' -o \
                 -name 'pf-shell' -o -name 'pocketforge-recovery-entry' \
             \) -print -quit
     )
