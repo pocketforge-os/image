@@ -182,10 +182,23 @@ static bool load_libraries(void)
     LOAD_EGL(CreateContext, PFNEGLCREATECONTEXTPROC, "eglCreateContext");
     LOAD_EGL(DestroyContext, PFNEGLDESTROYCONTEXTPROC, "eglDestroyContext");
     LOAD_EGL(MakeCurrent, PFNEGLMAKECURRENTPROC, "eglMakeCurrent");
-    LOAD_EGL(GetPlatformDisplay, PFNEGLGETPLATFORMDISPLAYEXTPROC,
-             "eglGetPlatformDisplayEXT");
 
 #undef LOAD_EGL
+
+    /*
+     * eglGetPlatformDisplayEXT is an EGL_EXT_platform_base entry point, not a
+     * core export: neither the GLVND dispatcher's libEGL.so.1 nor Mesa's
+     * libEGL_mesa.so.0 puts extension entry points in its dynamic symbol
+     * table. Resolve it through eglGetProcAddress, like every other EGL
+     * extension function.
+     */
+    egl.GetPlatformDisplay = (PFNEGLGETPLATFORMDISPLAYEXTPROC)
+        egl.GetProcAddress("eglGetPlatformDisplayEXT");
+    if (egl.GetPlatformDisplay == NULL) {
+        fprintf(stderr,
+                "pf-gpu-hang: eglGetProcAddress returned no eglGetPlatformDisplayEXT\n");
+        return false;
+    }
 
     return true;
 }
@@ -608,6 +621,34 @@ int main(void)
 
     if (!load_libraries()) {
         goto finish;
+    }
+
+    /*
+     * eglGetPlatformDisplayEXT exists only when the client extension string
+     * advertises EGL_EXT_platform_base, and the surfaceless platform also
+     * needs EGL_MESA_platform_surfaceless. Query EGL_NO_DISPLAY before the
+     * call so a missing extension is a typed setup failure rather than a
+     * silent EGL_NO_DISPLAY.
+     */
+    {
+        const char *client_extensions =
+            egl.QueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+        bool client_ok = true;
+
+        if (!has_extension(client_extensions, "EGL_EXT_platform_base")) {
+            fprintf(stderr,
+                    "pf-gpu-hang: missing client EGL extension EGL_EXT_platform_base\n");
+            client_ok = false;
+        }
+        if (!has_extension(client_extensions,
+                           "EGL_MESA_platform_surfaceless")) {
+            fprintf(stderr,
+                    "pf-gpu-hang: missing client EGL extension EGL_MESA_platform_surfaceless\n");
+            client_ok = false;
+        }
+        if (!client_ok) {
+            goto finish;
+        }
     }
 
     display = egl.GetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,

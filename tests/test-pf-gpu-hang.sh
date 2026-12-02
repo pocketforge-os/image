@@ -324,7 +324,250 @@ if readelf -d "${scratch}/pf-gpu-hang-host" \
     fail 'host binary must not link libEGL/libGLESv2 (dlopen only)'
 fi
 
-# (c) Static image-integration checks.
+# (c) Run the host binary against fake EGL/GLES libraries only. The fakes
+# mimic the device's GLVND dispatcher: core EGL entry points and
+# eglGetProcAddress are exported, but eglGetPlatformDisplayEXT is reachable
+# only through eglGetProcAddress. The fake platform-display entry returns
+# EGL_NO_DISPLAY, so the run stops at a controlled point and touches no GPU.
+# The fake libEGL constructor prints a marker, which proves the fake directory
+# (the only entry in LD_LIBRARY_PATH) was the loaded library source.
+fake="${scratch}/fake-libs"
+mkdir -p "${fake}"
+
+cat > "${scratch}/fake-egl.c" <<'FAKE_EGL_EOF'
+#define _POSIX_C_SOURCE 200809L
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef unsigned int EGLBoolean;
+typedef unsigned int EGLenum;
+typedef int EGLint;
+typedef void *EGLDisplay;
+typedef void *EGLConfig;
+typedef void *EGLContext;
+typedef void *EGLSurface;
+typedef void (*EGLProc)(void);
+
+#define EGL_TRUE 1u
+#define EGL_FALSE 0u
+#define EGL_SUCCESS 0x3000
+#define EGL_EXTENSIONS 0x3055
+#define EGL_OPENGL_ES_API 0x30A0
+#define EGL_NO_DISPLAY ((EGLDisplay)0)
+#define EGL_NO_CONFIG_KHR ((EGLConfig)0)
+#define EGL_NO_CONTEXT ((EGLContext)0)
+#define EGL_NO_SURFACE ((EGLSurface)0)
+#define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
+
+static const char default_client_extensions[] =
+    "EGL_EXT_client_extensions EGL_EXT_platform_base "
+    "EGL_MESA_platform_surfaceless";
+
+__attribute__((constructor))
+static void fake_egl_loaded(void)
+{
+    fprintf(stderr, "fake-egl: loaded\n");
+}
+
+static const char *client_extensions(void)
+{
+    const char *override = getenv("PF_FAKE_EGL_CLIENT_EXTENSIONS");
+
+    return override != NULL ? override : default_client_extensions;
+}
+
+static EGLDisplay fake_get_platform_display(EGLenum platform,
+                                            void *native_display,
+                                            const EGLint *attrib_list)
+{
+    (void)platform;
+    (void)native_display;
+    (void)attrib_list;
+    fprintf(stderr, "fake-egl: eglGetPlatformDisplayEXT called\n");
+    return EGL_NO_DISPLAY;
+}
+
+EGLProc eglGetProcAddress(const char *name)
+{
+    if (name != NULL && strcmp(name, "eglGetPlatformDisplayEXT") == 0) {
+        return (EGLProc)fake_get_platform_display;
+    }
+    return NULL;
+}
+
+EGLint eglGetError(void)
+{
+    return (EGLint)EGL_SUCCESS;
+}
+
+EGLBoolean eglInitialize(EGLDisplay display, EGLint *major, EGLint *minor)
+{
+    (void)display;
+    if (major != NULL) {
+        *major = 1;
+    }
+    if (minor != NULL) {
+        *minor = 4;
+    }
+    return EGL_TRUE;
+}
+
+EGLBoolean eglTerminate(EGLDisplay display)
+{
+    (void)display;
+    return EGL_TRUE;
+}
+
+const char *eglQueryString(EGLDisplay display, EGLint name)
+{
+    if (display == EGL_NO_DISPLAY && name == EGL_EXTENSIONS) {
+        return client_extensions();
+    }
+    return NULL;
+}
+
+EGLBoolean eglBindAPI(EGLenum api)
+{
+    (void)api;
+    return EGL_TRUE;
+}
+
+EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint *attribs,
+                           EGLConfig *configs, EGLint size, EGLint *count)
+{
+    (void)display;
+    (void)attribs;
+    (void)configs;
+    (void)size;
+    if (count != NULL) {
+        *count = 0;
+    }
+    return EGL_FALSE;
+}
+
+EGLContext eglCreateContext(EGLDisplay display, EGLConfig config,
+                            EGLContext share, const EGLint *attribs)
+{
+    (void)display;
+    (void)config;
+    (void)share;
+    (void)attribs;
+    return EGL_NO_CONTEXT;
+}
+
+EGLBoolean eglDestroyContext(EGLDisplay display, EGLContext context)
+{
+    (void)display;
+    (void)context;
+    return EGL_TRUE;
+}
+
+EGLBoolean eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface read,
+                          EGLContext context)
+{
+    (void)display;
+    (void)draw;
+    (void)read;
+    (void)context;
+    return EGL_TRUE;
+}
+FAKE_EGL_EOF
+
+cat > "${scratch}/fake-gles.c" <<'FAKE_GLES_EOF'
+#include <stdio.h>
+
+__attribute__((constructor))
+static void fake_gles_loaded(void)
+{
+    fprintf(stderr, "fake-gles: loaded\n");
+}
+
+int pf_fake_gles_stub(void)
+{
+    return 0;
+}
+FAKE_GLES_EOF
+
+cc -std=c11 -Wall -Wextra -Werror -Wno-cast-function-type -fPIC -shared \
+    -o "${fake}/libEGL.so.1" "${scratch}/fake-egl.c"
+cc -std=c11 -Wall -Wextra -Werror -fPIC -shared \
+    -o "${fake}/libGLESv2.so.2" "${scratch}/fake-gles.c"
+
+run_fake_egl() {
+    local name=$1
+    local rc
+
+    shift
+    set +e
+    env -u LD_PRELOAD -u LD_LIBRARY_PATH \
+        LD_LIBRARY_PATH="${fake}" "$@" \
+        timeout 10 "${scratch}/pf-gpu-hang-host" \
+        >"${scratch}/${name}.out" 2>"${scratch}/${name}.err"
+    rc=$?
+    set -e
+    [ "${rc}" -eq 1 ] \
+        || fail "${name}: fake-library run exited ${rc}, want setup failure 1"
+    grep -F 'fake-egl: loaded' "${scratch}/${name}.err" >/dev/null \
+        || fail "${name}: fake libEGL was not the loaded library"
+}
+
+run_fake_egl fake-run
+if grep -F 'lacks' "${scratch}/fake-run.err" >/dev/null; then
+    fail "fake-run: loader rejected an EGL entry point the device also lacks:" \
+        "$(grep -F 'lacks' "${scratch}/fake-run.err" | head -n 1)"
+fi
+grep -F 'eglGetPlatformDisplayEXT(surfaceless) failed' \
+    "${scratch}/fake-run.err" >/dev/null \
+    || fail 'fake-run: did not reach the surfaceless display call'
+grep -F 'fake-egl: eglGetPlatformDisplayEXT called' \
+    "${scratch}/fake-run.err" >/dev/null \
+    || fail 'fake-run: fake eglGetPlatformDisplayEXT was not called'
+python3 -I - "${scratch}/fake-run.out" error <<'PY'
+import json
+import sys
+
+path, want_status = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    lines = handle.read().splitlines()
+if len(lines) != 1:
+    sys.exit(f"expected one JSON line on stdout, got {len(lines)}")
+document = json.loads(lines[0])
+if document["hang"]["status"] != want_status:
+    sys.exit(f"hang.status={document['hang']['status']!r}, want {want_status!r}")
+if document["hang"]["returned"] is not False:
+    sys.exit("hang.returned must be false before any GPU work")
+if document["followup"]["dispatched"] is not False:
+    sys.exit("followup.dispatched must be false before any GPU work")
+PY
+
+# A missing client extension is reported as one typed line naming it, and the
+# surfaceless display entry point is never called.
+run_fake_egl missing-extension \
+    "PF_FAKE_EGL_CLIENT_EXTENSIONS=EGL_EXT_platform_base"
+grep -F 'missing client EGL extension EGL_MESA_platform_surfaceless' \
+    "${scratch}/missing-extension.err" >/dev/null \
+    || fail 'missing-extension: no typed line naming EGL_MESA_platform_surfaceless'
+if grep -F 'fake-egl: eglGetPlatformDisplayEXT called' \
+        "${scratch}/missing-extension.err" >/dev/null; then
+    fail 'missing-extension: called eglGetPlatformDisplayEXT without the extension'
+fi
+python3 -I - "${scratch}/missing-extension.out" error <<'PY'
+import json
+import sys
+
+path, want_status = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    lines = handle.read().splitlines()
+if len(lines) != 1:
+    sys.exit(f"expected one JSON line on stdout, got {len(lines)}")
+document = json.loads(lines[0])
+if document["hang"]["status"] != want_status:
+    sys.exit(f"hang.status={document['hang']['status']!r}, want {want_status!r}")
+PY
+
+# (d) Static image-integration checks.
 grep -F 'PF_GPU_HANG_BIN="${WORK}/pf-gpu-hang"' "${rootfs_builder}" >/dev/null \
     || fail 'build-rootfs.sh does not cross-compile into ${WORK}/pf-gpu-hang'
 grep -F 'PF_GPU_HANG_SRC_DIR="${SRC_DIR}/apps/pf-gpu-hang"' "${rootfs_builder}" >/dev/null \
